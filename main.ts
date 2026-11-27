@@ -1,4 +1,4 @@
-// png-squeeze v2: squeeze 1280x720 RGBA screenshots into the smallest lossless PNG.
+// png-squeeze v3: squeeze 1280x720 RGBA screenshots into the smallest lossless PNG.
 //
 // Strategy (all in this one file, Node built-ins only, deterministic, no clock):
 //  1. Decode the stored input PNG (inflate + unfilter).
@@ -12,14 +12,15 @@
 //         channel is dropped for a tRNS key instead.
 //     A non-grey palette image is not also tried as RGB/RGBA (a palette holds
 //     it in a third of the bytes or less); a grey image is tried both ways.
-//  3. Per form, build eight filtered variants — one fixed filter per row
-//     (None/Sub/Up/Average/Paeth) and three per-row choices (smallest sum of
+//  3. Per form, build nine filtered variants — one fixed filter per row
+//     (None/Sub/Up/Average/Paeth), three per-row choices (smallest sum of
 //     absolute signed bytes, smallest zero-order entropy, fewest distinct
-//     neighbouring byte pairs) — screen each with zlib level 6, re-deflate
-//     the best two at level 9 (default + filtered strategy), keep the smallest.
-//     Fixed-filter variants matter: on these screenshots an unfiltered row
-//     often deflates smaller than any filtered one, which no per-row proxy
-//     ever picks.
+//     neighbouring byte pairs) and brute force (per row, the filter whose row
+//     deflates smallest with the previous 32 KiB as dictionary) — screen
+//     each with zlib level 6, re-deflate the best two at level 9 (default +
+//     filtered strategy), keep the smallest. Fixed-filter variants matter:
+//     on these screenshots an unfiltered row often deflates smaller than any
+//     filtered one, which no per-row proxy ever picks.
 //  4. Write only IHDR / PLTE / tRNS / IDAT / IEND, bit depth 8, not
 //     interlaced — exactly what the contest's checker accepts.
 //
@@ -223,39 +224,62 @@ function pairsOf(buf) {
 function encodeForm(samples, width, height, colorType, bpp, plte, trns) {
   const rowBytes = width * bpp;
   const prev = new Uint8Array(rowBytes);
-  // Eight variants: fixed filter 0..4, then per-row SAD / entropy / pairs.
+  // Nine variants: fixed filter 0..4, per-row SAD / entropy / pairs, and
+  // brute force (per row, the filter whose row deflates smallest with the
+  // previous 32 KiB as dictionary, as the kit's reference screens it).
   const variants = [];
-  for (let v = 0; v < 8; v++) variants.push(new Uint8Array((rowBytes + 1) * height));
-  const VARIANT_NAMES = ['none', 'sub', 'up', 'avg', 'paeth', 'sad', 'ent', 'pairs'];
-  const trial = new Uint8Array(rowBytes);
-  const pos = new Array(8).fill(0);
+  for (let v = 0; v < 9; v++) variants.push(new Uint8Array((rowBytes + 1) * height));
+  const VARIANT_NAMES = ['none', 'sub', 'up', 'avg', 'paeth', 'sad', 'ent', 'pairs', 'brute'];
+  const filt = [];
+  for (let f = 0; f < 5; f++) filt.push(new Uint8Array(rowBytes));
+  const trialBuf = new Uint8Array(rowBytes + 1);
+  const pos = new Array(9).fill(0);
   for (let y = 0; y < height; y++) {
     const row = samples.subarray(y * rowBytes, (y + 1) * rowBytes);
     let sadF = 0, sadBest = Infinity;
     let entF = 0, entBest = Infinity;
     let pairsF = 0, pairsBest = Infinity;
     for (let f = 0; f <= 4; f++) {
-      filterRow(row, prev, bpp, f, trial);
+      filterRow(row, prev, bpp, f, filt[f]);
       const v = variants[f];
       const at = pos[f]++;
       v[at] = f;
-      v.set(trial, at + 1);
+      v.set(filt[f], at + 1);
       pos[f] += rowBytes;
-      const s = sad(trial);
+      const s = sad(filt[f]);
       if (s < sadBest) { sadBest = s; sadF = f; }
-      const e = entropyBits(trial);
+      const e = entropyBits(filt[f]);
       if (e < entBest) { entBest = e; entF = f; }
-      const pr = pairsOf(trial);
+      const pr = pairsOf(filt[f]);
       if (pr < pairsBest) { pairsBest = pr; pairsF = f; }
     }
     for (let k = 0; k < 3; k++) {
       const f = k === 0 ? sadF : k === 1 ? entF : pairsF;
-      filterRow(row, prev, bpp, f, trial);
       const v = variants[5 + k];
       const at = pos[5 + k]++;
       v[at] = f;
-      v.set(trial, at + 1);
+      v.set(filt[f], at + 1);
       pos[5 + k] += rowBytes;
+    }
+    // Brute force: the filter whose row (filter byte + filtered bytes)
+    // deflates smallest at level 4 with the previous 32 KiB as dictionary.
+    let bruteF = 0, bruteBest = Infinity;
+    const bpos = pos[8];
+    const before = variants[8].subarray(Math.max(0, bpos - 32768), bpos);
+    for (let f = 0; f <= 4; f++) {
+      trialBuf[0] = f;
+      trialBuf.set(filt[f], 1);
+      const d = deflateSync(trialBuf, before.length === 0
+        ? { level: 4, memLevel: 9 }
+        : { level: 4, memLevel: 9, dictionary: before });
+      if (d.length < bruteBest) { bruteBest = d.length; bruteF = f; }
+    }
+    {
+      const v = variants[8];
+      const at = pos[8]++;
+      v[at] = bruteF;
+      v.set(filt[bruteF], at + 1);
+      pos[8] += rowBytes;
     }
     prev.set(row);
   }
@@ -265,12 +289,14 @@ function encodeForm(samples, width, height, colorType, bpp, plte, trns) {
   scored.sort((a, b) => a.len - b.len);
   let bestDeflated = null;
   let bestName = '';
+  let bestVariant = -1;
   for (const { i } of scored.slice(0, 2)) {
     for (const strategy of [0, 1]) {
       const d = deflateSync(variants[i], { level: 9, strategy });
       if (!bestDeflated || d.length < bestDeflated.length) {
         bestDeflated = d;
         bestName = `${VARIANT_NAMES[i]}:s${strategy}`;
+        bestVariant = i;
       }
     }
   }

@@ -25,7 +25,7 @@ MAKEFUN_INPUT_DIR=path/to/practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
 
 ## Practice-set score
 
-Scored with the kit's own scorer on the practice set: **702,423 / 1,000,000** (all 8 instances answered, pixel-exact), against the house baseline's **420,399** on the same set. Whole-set wall time about 13 s locally.
+Scored with the kit's own scorer on the practice set: **705,484 / 1,000,000** (all 8 instances answered, pixel-exact), against the house baseline's **420,399** on the same set. Whole-set wall time about 19 s locally.
 
 ## License
 

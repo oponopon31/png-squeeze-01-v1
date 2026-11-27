@@ -1,13 +1,27 @@
-// png-squeeze: squeeze 1280x720 RGBA screenshots into the smallest lossless PNG.
+// png-squeeze v2: squeeze 1280x720 RGBA screenshots into the smallest lossless PNG.
 //
 // Strategy (all in this one file, Node built-ins only, deterministic, no clock):
 //  1. Decode the stored input PNG (inflate + unfilter).
-//  2. Pick the smallest exact colour type: palette (<=256 distinct RGBA colours,
-//     with tRNS when any alpha < 255), grey (R=G=B), grey+alpha, RGB (opaque) or RGBA.
-//  3. Per row, choose the PNG filter (None/Sub/Up/Average/Paeth) with the smallest
-//     sum of absolute signed filtered bytes; also build an all-Paeth variant.
-//  4. Deflate each variant with zlib level 9 (default + filtered strategy) and
-//     keep the smallest output. Write IHDR/PLTE/tRNS/IDAT/IEND only.
+//  2. Screen candidate forms the way the kit's own scale compressor does, and
+//     keep the smallest total (IDAT + PLTE/tRNS chunk overhead):
+//       - palette (at most 256 distinct RGBA colours), tried in count order and
+//         in luminance order, transparent entries first so tRNS stays short;
+//       - grey (type 0) / grey+alpha (type 4) when every pixel is grey;
+//       - RGB (type 2) / RGBA (type 6) otherwise; when every non-opaque pixel
+//         is one fully transparent value no opaque pixel uses, the alpha
+//         channel is dropped for a tRNS key instead.
+//     A non-grey palette image is not also tried as RGB/RGBA (a palette holds
+//     it in a third of the bytes or less); a grey image is tried both ways.
+//  3. Per form, build eight filtered variants — one fixed filter per row
+//     (None/Sub/Up/Average/Paeth) and three per-row choices (smallest sum of
+//     absolute signed bytes, smallest zero-order entropy, fewest distinct
+//     neighbouring byte pairs) — screen each with zlib level 6, re-deflate
+//     the best two at level 9 (default + filtered strategy), keep the smallest.
+//     Fixed-filter variants matter: on these screenshots an unfiltered row
+//     often deflates smaller than any filtered one, which no per-row proxy
+//     ever picks.
+//  4. Write only IHDR / PLTE / tRNS / IDAT / IEND, bit depth 8, not
+//     interlaced — exactly what the contest's checker accepts.
 //
 // Usage (as the grader runs it): node /bot/main.ts   (reads /input, writes /output)
 // Local: MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
@@ -105,7 +119,6 @@ function decodePng(bytes) {
       cur[x] = v;
     }
     prev.set(cur);
-    // Expand to RGBA.
     const o = y * width * 4;
     if (colorType === 6) {
       rgba.set(cur, o);
@@ -140,7 +153,6 @@ function decodePng(bytes) {
 }
 
 // ---- Filters ----
-// Filter one row (src = raw pixel bytes, bpp bytes per pixel) with filter f into dst.
 function filterRow(src, prev, bpp, f, dst) {
   const n = src.length;
   if (f === 0) { dst.set(src); return; }
@@ -159,7 +171,6 @@ function filterRow(src, prev, bpp, f, dst) {
     }
     return;
   }
-  // Paeth
   for (let x = 0; x < n; x++) {
     const a = x >= bpp ? src[x - bpp] : 0;
     const b = prev[x];
@@ -179,8 +190,7 @@ function sad(buf) {
   }
   return s;
 }
-// Zero-order entropy estimate (bits) of filtered bytes, via a 256-bin histogram.
-// entropy = n*log2(n) - sum c*log2(c); log2(c) precomputed for c up to 8192.
+// Zero-order entropy estimate (bits): n*log2(n) - sum c*log2(c).
 const HIST = new Uint32Array(256);
 const LOG2 = new Float64Array(8193);
 for (let i = 2; i <= 8192; i++) LOG2[i] = Math.log2(i);
@@ -194,43 +204,78 @@ function entropyBits(buf) {
   }
   return buf.length * LOG2[Math.min(buf.length, 8192)] - sum;
 }
+// Fewest distinct neighbouring byte pairs in the filtered row.
+const PAIR_SEEN = new Uint32Array(65536);
+let pairStamp = 0;
+function pairsOf(buf) {
+  const stamp = ++pairStamp;
+  let n = 0;
+  for (let i = 1; i < buf.length; i++) {
+    const pair = (buf[i - 1] << 8) | buf[i];
+    if (PAIR_SEEN[pair] !== stamp) { PAIR_SEEN[pair] = stamp; n++; }
+  }
+  return n;
+}
 
-// ---- Encode one image ----
-// pixels: Uint8Array of raw pixel bytes in the chosen format (bpp bytes/px), w x h.
-// Returns the full PNG bytes.
-function encodePng(pixels, width, height, colorType, bpp, plte, trns) {
+// ---- Encode one form ----
+// samples: raw pixel bytes in the form's format (bpp bytes/px). Returns the
+// smallest PNG (bytes) among the screened filter variants, with its IDAT.
+function encodeForm(samples, width, height, colorType, bpp, plte, trns) {
   const rowBytes = width * bpp;
-  const tmp = new Uint8Array(rowBytes);
   const prev = new Uint8Array(rowBytes);
-
-  // Build three filtered variants: per-row SAD-best, per-row entropy-best, all-Paeth.
-  const best = new Uint8Array((rowBytes + 1) * height);
-  const ent = new Uint8Array((rowBytes + 1) * height);
-  const paeth = new Uint8Array((rowBytes + 1) * height);
-  const cand = new Uint8Array(rowBytes);
-  let bp = 0, ep = 0, pp = 0;
+  // Eight variants: fixed filter 0..4, then per-row SAD / entropy / pairs.
+  const variants = [];
+  for (let v = 0; v < 8; v++) variants.push(new Uint8Array((rowBytes + 1) * height));
+  const VARIANT_NAMES = ['none', 'sub', 'up', 'avg', 'paeth', 'sad', 'ent', 'pairs'];
+  const trial = new Uint8Array(rowBytes);
+  const pos = new Array(8).fill(0);
   for (let y = 0; y < height; y++) {
-    const row = pixels.subarray(y * rowBytes, (y + 1) * rowBytes);
-    // Paeth variant.
-    paeth[pp++] = 4;
-    filterRow(row, prev, bpp, 4, paeth.subarray(pp, pp + rowBytes));
-    pp += rowBytes;
-    // SAD-best and entropy-best variants.
-    let bestF = 0, bestS = Infinity, entF = 0, entE = Infinity;
+    const row = samples.subarray(y * rowBytes, (y + 1) * rowBytes);
+    let sadF = 0, sadBest = Infinity;
+    let entF = 0, entBest = Infinity;
+    let pairsF = 0, pairsBest = Infinity;
     for (let f = 0; f <= 4; f++) {
-      filterRow(row, prev, bpp, f, cand);
-      const s = sad(cand);
-      if (s < bestS) { bestS = s; bestF = f; tmp.set(cand); }
-      const e = entropyBits(cand);
-      if (e < entE) { entE = e; entF = f; }
+      filterRow(row, prev, bpp, f, trial);
+      const v = variants[f];
+      const at = pos[f]++;
+      v[at] = f;
+      v.set(trial, at + 1);
+      pos[f] += rowBytes;
+      const s = sad(trial);
+      if (s < sadBest) { sadBest = s; sadF = f; }
+      const e = entropyBits(trial);
+      if (e < entBest) { entBest = e; entF = f; }
+      const pr = pairsOf(trial);
+      if (pr < pairsBest) { pairsBest = pr; pairsF = f; }
     }
-    best[bp++] = bestF;
-    best.set(tmp, bp);
-    bp += rowBytes;
-    ent[ep++] = entF;
-    filterRow(row, prev, bpp, entF, ent.subarray(ep, ep + rowBytes));
-    ep += rowBytes;
+    for (let k = 0; k < 3; k++) {
+      const f = k === 0 ? sadF : k === 1 ? entF : pairsF;
+      filterRow(row, prev, bpp, f, trial);
+      const v = variants[5 + k];
+      const at = pos[5 + k]++;
+      v[at] = f;
+      v.set(trial, at + 1);
+      pos[5 + k] += rowBytes;
+    }
     prev.set(row);
+  }
+
+  // Screen at level 6, re-deflate the best two at level 9 (both strategies).
+  const scored = variants.map((data, i) => ({ i, len: deflateSync(data, { level: 6 }).length }));
+  scored.sort((a, b) => a.len - b.len);
+  let bestDeflated = null;
+  let bestName = '';
+  for (const { i } of scored.slice(0, 2)) {
+    for (const strategy of [0, 1]) {
+      const d = deflateSync(variants[i], { level: 9, strategy });
+      if (!bestDeflated || d.length < bestDeflated.length) {
+        bestDeflated = d;
+        bestName = `${VARIANT_NAMES[i]}:s${strategy}`;
+      }
+    }
+  }
+  if (process.env.PNG_DEBUG) {
+    console.error(`  form ct=${colorType} bpp=${bpp} winner=${bestName} idat=${bestDeflated.length} (l6: ${scored.map((s) => VARIANT_NAMES[s.i] + '=' + s.len).join(' ')})`);
   }
 
   const ihdr = new Uint8Array(13);
@@ -238,98 +283,128 @@ function encodePng(pixels, width, height, colorType, bpp, plte, trns) {
   dv.setUint32(0, width);
   dv.setUint32(4, height);
   ihdr[8] = 8; ihdr[9] = colorType; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
-
   const parts = [
     new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk(new Uint8Array([0x49, 0x48, 0x44, 0x52]), ihdr),
   ];
   if (plte) parts.push(chunk(new Uint8Array([0x50, 0x4c, 0x54, 0x45]), plte));
   if (trns) parts.push(chunk(new Uint8Array([0x74, 0x52, 0x4e, 0x53]), trns));
-
-  // Deflate the variants, keep the smallest. Both strategies for each variant:
-  // the filtered strategy wins often enough to pay for the extra passes.
-  let bestDeflated = null;
-  let bestVariant = -1, bestStrategy = -1;
-  const variants = [best, ent, paeth];
-  for (let vi = 0; vi < variants.length; vi++) {
-    for (const strategy of [0, 1]) {
-      const d = deflateSync(variants[vi], { level: 9, strategy });
-      if (!bestDeflated || d.length < bestDeflated.length) {
-        bestDeflated = d; bestVariant = vi; bestStrategy = strategy;
-      }
-    }
-  }
-  if (process.env.PNG_DEBUG) {
-    console.error(`encode: type=${colorType} bpp=${bpp} variant=${bestVariant} strategy=${bestStrategy} bytes=${bestDeflated.length}`);
-  }
   parts.push(chunk(new Uint8Array([0x49, 0x44, 0x41, 0x54]), new Uint8Array(bestDeflated)));
   parts.push(chunk(new Uint8Array([0x49, 0x45, 0x4e, 0x44]), new Uint8Array(0)));
   return concat(parts);
 }
 
+// ---- Forms ----
+// The one fully transparent value (grey or RGB) the image may key by tRNS
+// instead of an alpha channel: every pixel opaque or that exact value at
+// alpha 0, and no opaque pixel of the same value. Null when there is none.
+function transparentKey(rgba, grey) {
+  let key = -1;
+  for (let d = 0; d < rgba.length; d += 4) {
+    const a = rgba[d + 3];
+    if (a === 255) continue;
+    if (a !== 0) return null;
+    const v = grey ? rgba[d] : (rgba[d] << 16) | (rgba[d + 1] << 8) | rgba[d + 2];
+    if (key === -1) key = v;
+    else if (key !== v) return null;
+  }
+  if (key === -1) return null;
+  for (let d = 0; d < rgba.length; d += 4) {
+    if (rgba[d + 3] !== 255) continue;
+    const v = grey ? rgba[d] : (rgba[d] << 16) | (rgba[d + 1] << 8) | rgba[d + 2];
+    if (v === key) return null;
+  }
+  return key;
+}
+
 function compressImage(rgba, width, height) {
   const n = width * height;
-  // Analyse: unique colours, grey?, opaque?
-  const seen = new Map();
+  const counts = new Map();
   let grey = true, opaque = true;
   for (let i = 0; i < n; i++) {
     const r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2], a = rgba[i * 4 + 3];
     if (r !== g || g !== b) grey = false;
     if (a !== 255) opaque = false;
-    if (seen.size <= 256) {
+    if (counts.size <= 256) {
       const key = (r << 24) | (g << 16) | (b << 8) | a;
-      if (!seen.has(key)) seen.set(key, 1);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
     }
   }
-  if (process.env.PNG_DEBUG) console.error(`analyse: unique=${seen.size} grey=${grey} opaque=${opaque}`);
+  const palette = counts.size <= 256;
+  if (process.env.PNG_DEBUG) console.error(`analyse: unique=${counts.size} grey=${grey} opaque=${opaque}`);
 
-  if (seen.size <= 256) {
-    // Palette. Order by luminance so neighbouring indices track brightness.
-    const cols = [...seen.keys()].map((k) => [
-      (k >>> 24) & 0xff, (k >>> 16) & 0xff, (k >>> 8) & 0xff, k & 0xff,
-    ]);
-    cols.sort((p, q) => {
-      const lp = 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
-      const lq = 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2];
-      return lp - lq || p[0] - q[0] || p[1] - q[1] || p[2] - q[2] || p[3] - q[3];
-    });
-    const index = new Map();
-    cols.forEach((c, i) => index.set((c[0] << 24) | (c[1] << 16) | (c[2] << 8) | c[3], i));
-    const pixels = new Uint8Array(n);
-    for (let i = 0; i < n; i++) {
-      const key = (rgba[i * 4] << 24) | (rgba[i * 4 + 1] << 16) | (rgba[i * 4 + 2] << 8) | rgba[i * 4 + 3];
-      pixels[i] = index.get(key);
-    }
-    const plte = new Uint8Array(cols.length * 3);
-    const trns = new Uint8Array(cols.length);
-    let needTrns = false;
-    cols.forEach((c, i) => {
-      plte[i * 3] = c[0]; plte[i * 3 + 1] = c[1]; plte[i * 3 + 2] = c[2];
-      trns[i] = c[3];
-      if (c[3] !== 255) needTrns = true;
-    });
-    return encodePng(pixels, width, height, 3, 1, plte, needTrns ? trns : null);
-  }
-  if (grey) {
-    if (opaque) {
+  const forms = [];
+  if (palette) {
+    // Palette in count order and in luminance order; transparent entries
+    // first so tRNS covers only the leading entries.
+    const cols = [...counts.entries()].map(([k, c]) => ({
+      word: k,
+      rgba: [(k >>> 24) & 0xff, (k >>> 16) & 0xff, (k >>> 8) & 0xff, k & 0xff],
+      count: c,
+    }));
+    for (const order of ['count', 'luminance']) {
+      const lum = (c) => 299 * c.rgba[0] + 587 * c.rgba[1] + 114 * c.rgba[2];
+      const entries = [...cols].sort((x, y) => {
+        const ta = x.rgba[3] === 255 ? 1 : 0;
+        const tb = y.rgba[3] === 255 ? 1 : 0;
+        if (ta !== tb) return ta - tb;
+        if (ta === 0 && x.rgba[3] !== y.rgba[3]) return x.rgba[3] - y.rgba[3];
+        if (order === 'luminance') return lum(x) - lum(y) || x.word - y.word;
+        return y.count - x.count || x.word - y.word;
+      });
+      const index = new Map(entries.map((c, i) => [c.word, i]));
       const pixels = new Uint8Array(n);
-      for (let i = 0; i < n; i++) pixels[i] = rgba[i * 4];
-      return encodePng(pixels, width, height, 0, 1, null, null);
+      for (let i = 0; i < n; i++) {
+        const key = (rgba[i * 4] << 24) | (rgba[i * 4 + 1] << 16) | (rgba[i * 4 + 2] << 8) | rgba[i * 4 + 3];
+        pixels[i] = index.get(key);
+      }
+      const plte = new Uint8Array(entries.length * 3);
+      let transparent = 0;
+      entries.forEach((c, i) => {
+        plte[i * 3] = c.rgba[0]; plte[i * 3 + 1] = c.rgba[1]; plte[i * 3 + 2] = c.rgba[2];
+        if (c.rgba[3] !== 255) transparent = i + 1;
+      });
+      const trns = transparent === 0 ? null : Uint8Array.from(entries.slice(0, transparent), (c) => c.rgba[3]);
+      forms.push({ colorType: 3, bpp: 1, samples: pixels, plte, trns });
     }
-    const pixels = new Uint8Array(n * 2);
-    for (let i = 0; i < n; i++) { pixels[i * 2] = rgba[i * 4]; pixels[i * 2 + 1] = rgba[i * 4 + 3]; }
-    return encodePng(pixels, width, height, 4, 2, null, null);
-  }
-  if (opaque) {
-    const pixels = new Uint8Array(n * 3);
-    for (let i = 0; i < n; i++) {
-      pixels[i * 3] = rgba[i * 4];
-      pixels[i * 3 + 1] = rgba[i * 4 + 1];
-      pixels[i * 3 + 2] = rgba[i * 4 + 2];
+    if (!grey) {
+      // A non-grey palette image is not also tried as RGB/RGBA.
+      let best = null;
+      for (const f of forms) {
+        const png = encodeForm(f.samples, width, height, f.colorType, f.bpp, f.plte, f.trns);
+        if (!best || png.length < best.length) best = png;
+      }
+      return best;
     }
-    return encodePng(pixels, width, height, 2, 3, null, null);
   }
-  return encodePng(rgba, width, height, 6, 4, null, null);
+
+  // Channel form (grey or colour), dropping the alpha channel for a tRNS
+  // key when the image allows it.
+  const key = opaque ? null : transparentKey(rgba, grey);
+  let colorType, trns = null;
+  if (grey) {
+    colorType = opaque || key !== null ? 0 : 4;
+    if (key !== null) trns = Uint8Array.of(0, key);
+  } else {
+    colorType = opaque || key !== null ? 2 : 6;
+    if (key !== null) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
+  }
+  const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[colorType];
+  const samples = new Uint8Array(n * bpp);
+  for (let i = 0, d = 0, s = 0; i < n; i++, d += 4, s += bpp) {
+    if (colorType === 0) samples[s] = rgba[d];
+    else if (colorType === 4) { samples[s] = rgba[d]; samples[s + 1] = rgba[d + 3]; }
+    else if (colorType === 2) { samples[s] = rgba[d]; samples[s + 1] = rgba[d + 1]; samples[s + 2] = rgba[d + 2]; }
+    else { samples[s] = rgba[d]; samples[s + 1] = rgba[d + 1]; samples[s + 2] = rgba[d + 2]; samples[s + 3] = rgba[d + 3]; }
+  }
+  forms.push({ colorType, bpp, samples, plte: null, trns });
+
+  let best = null;
+  for (const f of forms) {
+    const png = encodeForm(f.samples, width, height, f.colorType, f.bpp, f.plte, f.trns);
+    if (!best || png.length < best.length) best = png;
+  }
+  return best;
 }
 
 // ---- Main ----
